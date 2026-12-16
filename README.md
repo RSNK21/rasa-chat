@@ -39,3 +39,31 @@ GEMINI_API_KEY="your-api-key" python rag_engine.py "How does Dr. Sathyanarayana 
    ```toml
    GEMINI_API_KEY = "your-api-key"
    ```
+
+## 4. Web API for brahmavidya.co.in (`api.py`)
+
+The chat on brahmavidya.co.in (the floating lotus) talks to `api.py`, a small FastAPI server
+that wraps `rag_engine.py`. It streams answers, adds the sources, limits how fast one visitor
+can ask, and saves the "say something about the answer" notes.
+
+**Run it locally**
+```bash
+pip install -r requirements-api.txt
+export GEMINI_API_KEY="your-api-key"
+uvicorn api:app --port 7860
+```
+
+**Host it free on Hugging Face Spaces**
+1. huggingface.co → New Space → SDK **Docker** → name it `rasa-chat` (CPU basic, free).
+2. Upload `Dockerfile`, `requirements-api.txt`, `rag_engine.py`, `api.py`, `chunks.json.gz`,
+   `index.npz`, and `SPACE_README.md` renamed to `README.md`.
+3. Settings → Variables and secrets → **New secret** `GEMINI_API_KEY`. Optional: `ADMIN_TOKEN`
+   (to download feedback at `/feedback?token=...`), `RATE_PER_MIN`, `RATE_PER_DAY`.
+4. When the Space shows *Running*, open `https://<user>-rasa-chat.hf.space/health`.
+5. Put that address in the website's `site.json` → `rasa_chat.endpoint` and push.
+
+Notes: a free Space sleeps after about two days without visitors and wakes on the next
+question (first answer then takes about a minute). Feedback is kept in `feedback.jsonl`,
+which a free Space loses on restart; download it now and then, or attach Space storage and
+set `FEEDBACK_FILE=/data/feedback.jsonl`. Only brahmavidya.co.in (and localhost) may call
+the API; change `ALLOWED_ORIGINS` to add another site.

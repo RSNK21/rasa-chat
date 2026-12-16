@@ -1,0 +1,8 @@
+# Web API (api.py). CPU-only torch keeps the server image small.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+google-genai>=1.0.0
+numpy>=1.26.0
+sentence-transformers>=3.0.0
+fastapi>=0.110
+uvicorn[standard]>=0.29
