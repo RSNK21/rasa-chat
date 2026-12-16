@@ -43,13 +43,24 @@ GEMINI_API_KEY="your-api-key" python rag_engine.py "How does Dr. Sathyanarayana 
 ## 4. Web API for brahmavidya.co.in (`api.py`)
 
 The chat on brahmavidya.co.in (the floating lotus) talks to `api.py`, a small FastAPI server
-that wraps `rag_engine.py`. It streams answers, adds the sources, limits how fast one visitor
-can ask, and saves the "say something about the answer" notes.
+that wraps `rag_engine.py`. It limits how fast one visitor can ask and saves the
+"say something about the answer" notes.
+
+**How it answers: passages first, AI second.**
+- Every question is answered first by the free search (local E5 embeddings + BM25; no key,
+  no cost). The visitor sees the best passages from Dr. Sathyanarayana's own writing, with the
+  sentences that answer the question picked out and the matched words marked.
+- If `GEMINI_API_KEY` is set, Gemini then writes a short summary above those passages, with
+  [1] [2] references to them.
+- If there is no key, or the quota runs out, or Gemini is down, the passages still stand on
+  their own. After a quota error the server stops asking Gemini for 15 minutes
+  (`AI_PAUSE_SECONDS`), so visitors never wait on a dead service.
+- `AI_ANSWERS=off` keeps it passages-only even with a key. `/health` shows `"ai": "on" | "paused" | "off"`.
 
 **Run it locally**
 ```bash
 pip install -r requirements-api.txt
-export GEMINI_API_KEY="your-api-key"
+export GEMINI_API_KEY="your-api-key"   # optional: leave out for passages-only answers
 uvicorn api:app --port 7860
 ```
 
@@ -57,7 +68,8 @@ uvicorn api:app --port 7860
 1. huggingface.co → New Space → SDK **Docker** → name it `rasa-chat` (CPU basic, free).
 2. Upload `Dockerfile`, `requirements-api.txt`, `rag_engine.py`, `api.py`, `chunks.json.gz`,
    `index.npz`, and `SPACE_README.md` renamed to `README.md`.
-3. Settings → Variables and secrets → **New secret** `GEMINI_API_KEY`. Optional: `ADMIN_TOKEN`
+3. Optional: Settings → Variables and secrets → **New secret** `GEMINI_API_KEY` for the AI
+   summaries (without it the bot answers with passages only). Also optional: `ADMIN_TOKEN`
    (to download feedback at `/feedback?token=...`), `RATE_PER_MIN`, `RATE_PER_DAY`.
 4. When the Space shows *Running*, open `https://<user>-rasa-chat.hf.space/health`.
 5. Put that address in the website's `site.json` → `rasa_chat.endpoint` and push.
