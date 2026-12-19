@@ -44,7 +44,8 @@ with gr.Blocks(title="RaSa chat API") as info:
     gr.Button("gpu", visible=False).click(_gpu_placeholder)
 
 # The API routes come first; the small page above shows at the Space's front door.
-app = gr.mount_gradio_app(app, info, path="/")
+# ssr_mode=False: on Spaces, Gradio would otherwise start a Node helper that takes the port.
+app = gr.mount_gradio_app(app, info, path="/", ssr_mode=False)
 
 if __name__ == "__main__":
     # Use the address the Space gives Gradio (on ZeroGPU it is not always 7860).
