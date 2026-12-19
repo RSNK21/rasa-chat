@@ -40,6 +40,8 @@ with gr.Blocks(title="RaSa chat API") as info:
         "from the writings of Padma Shri Dr. R. Sathyanarayana.\n\n"
         "Status: [/health](/health)"
     )
+    # ZeroGPU looks for a GPU function wired to the page; this hidden button is that wire.
+    gr.Button("gpu", visible=False).click(_gpu_placeholder)
 
 # The API routes come first; the small page above shows at the Space's front door.
 app = gr.mount_gradio_app(app, info, path="/")
