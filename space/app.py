@@ -47,4 +47,9 @@ with gr.Blocks(title="RaSa chat API") as info:
 app = gr.mount_gradio_app(app, info, path="/")
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=7860)
+    # Use the address the Space gives Gradio (on ZeroGPU it is not always 7860).
+    uvicorn.run(
+        app,
+        host=os.environ.get("GRADIO_SERVER_NAME", "0.0.0.0"),
+        port=int(os.environ.get("GRADIO_SERVER_PORT", "7860")),
+    )
