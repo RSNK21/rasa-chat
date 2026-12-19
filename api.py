@@ -16,10 +16,21 @@ Endpoints
                        {"type":"done"} | {"type":"error","message":"..."}
     POST /feedback   {"question","answer","rating":"up|down|","comment"}
     GET  /feedback?token=ADMIN_TOKEN   download the saved feedback (JSON lines)
+    GET  /usage?token=ADMIN_TOKEN      today's AI spending against the daily budget
 
 Settings (environment variables / Space secrets)
-    GEMINI_API_KEY   optional. Without it RaSa answers with passages only (free, no AI).
-                     With it, an AI summary is written above the passages. Never put it in the repo.
+    OPENROUTER_API_KEY  optional. With it, OpenRouter writes the AI summary above the passages.
+    GEMINI_API_KEY   optional, used when there is no OpenRouter key (direct Gemini).
+                     With neither, RaSa answers with passages only (free, no AI). Never put keys in the repo.
+    AI_PROVIDER      "openrouter" or "gemini" (default: openrouter when its key is set)
+    AI_MODEL         model for the summary (default google/gemini-3.5-flash-lite on OpenRouter)
+    AI_PASSAGES      passages sent to the AI (default 5; visitors still see all 8)
+    AI_MAX_TOKENS    longest summary in tokens (default 800)
+    DAILY_BUDGET_INR AI spending per day in rupees (default 13). When used up, passages only
+                     until midnight IST. 0 switches the cap off.
+    USD_INR          rupees per US dollar for the budget (default 90)
+    PRICE_IN_PER_M / PRICE_OUT_PER_M  USD per million tokens, used only when a cost is not reported
+    BUDGET_FILE      where today's spending is kept (default budget.json; use /data/... with Space storage)
     AI_ANSWERS       set to "off" to use passages only even when a key is present
     ALLOWED_ORIGINS  comma separated; default: brahmavidya.co.in + GitHub Pages preview + localhost
     RATE_PER_MIN     questions per visitor per minute (default 6)
@@ -36,16 +47,16 @@ import os
 import threading
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Iterator
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, Field
-
-import re
-
 from google.genai import types as gtypes
+from pydantic import BaseModel, Field
 
 from rag_engine import DEFAULT_CHAT_MODEL, SYSTEM_INSTRUCTION, RaSaRAG, _TOKEN_RE, _fold_diacritics, tokenize
 
@@ -64,8 +75,25 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 FEEDBACK_FILE = os.environ.get("FEEDBACK_FILE", "feedback.jsonl")
 CHAT_MODEL = os.environ.get("CHAT_MODEL", DEFAULT_CHAT_MODEL)
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_KEY") or ""
-AI_WANTED = bool(GEMINI_KEY) and os.environ.get("AI_ANSWERS", "on").lower() != "off"
+OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+# Which service writes the summary. OpenRouter wins when its key is set.
+AI_PROVIDER = os.environ.get("AI_PROVIDER", "openrouter" if OPENROUTER_KEY else "gemini").lower()
+AI_KEY = OPENROUTER_KEY if AI_PROVIDER == "openrouter" else GEMINI_KEY
+AI_MODEL = os.environ.get(
+    "AI_MODEL", "google/gemini-3.5-flash-lite" if AI_PROVIDER == "openrouter" else CHAT_MODEL
+)
+AI_WANTED = bool(AI_KEY) and os.environ.get("AI_ANSWERS", "on").lower() != "off"
 AI_PAUSE_SECONDS = int(os.environ.get("AI_PAUSE_SECONDS", "900"))  # rest after a quota error
+AI_PASSAGES = int(os.environ.get("AI_PASSAGES", "5"))       # passages sent to the AI (visitors see all TOP_K)
+AI_MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "800"))  # caps the cost of one summary
+# Daily spending cap. When today's AI cost reaches it, RaSa answers with passages only until
+# midnight IST. OpenRouter reports the real cost of each call; the prices below are used only
+# when a cost is not reported (direct Gemini, or a visitor who leaves mid-answer).
+DAILY_BUDGET_INR = float(os.environ.get("DAILY_BUDGET_INR", "13"))
+USD_INR = float(os.environ.get("USD_INR", "90"))
+PRICE_IN_PER_M = float(os.environ.get("PRICE_IN_PER_M", "0.30"))    # USD per million input tokens
+PRICE_OUT_PER_M = float(os.environ.get("PRICE_OUT_PER_M", "2.50"))  # USD per million output tokens
+BUDGET_FILE = os.environ.get("BUDGET_FILE", "budget.json")
 SHOW_PASSAGES = 6
 TOP_K = 8
 MAX_Q = 1200        # characters in one question
@@ -107,6 +135,8 @@ def rag() -> RaSaRAG:
 def _warm() -> None:
     """Load the corpus and the embedding model before the first visitor arrives."""
     global _dense_ok
+    _load_budget()
+    print(f"[info] AI: {AI_PROVIDER} {AI_MODEL} ({ai_state()}), budget ₹{DAILY_BUDGET_INR:g}/day")
     try:
         r = rag()
         if r.has_dense_index:
@@ -233,12 +263,84 @@ def best_quote(text: str, terms: set[str], idf: dict[str, float], limit: int = 4
     return quote, marks
 
 
+# ---------- daily budget (resets at midnight IST) ----------
+_IST = timezone(timedelta(hours=5, minutes=30))
+_budget_lock = threading.Lock()
+_budget = {"day": "", "usd": 0.0}
+
+
+def _today() -> str:
+    return datetime.now(_IST).strftime("%Y-%m-%d")
+
+
+def _load_budget() -> None:
+    try:
+        with open(BUDGET_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved.get("day") == _today():
+            _budget.update(day=saved["day"], usd=float(saved.get("usd", 0.0)))
+    except (OSError, ValueError, KeyError):
+        pass
+
+
+def spent_today_inr() -> float:
+    with _budget_lock:
+        if _budget["day"] != _today():
+            _budget.update(day=_today(), usd=0.0)
+        return _budget["usd"] * USD_INR
+
+
+def budget_left() -> bool:
+    return DAILY_BUDGET_INR <= 0 or spent_today_inr() < DAILY_BUDGET_INR
+
+
+def _add_spend(usd: float) -> None:
+    if usd <= 0:
+        return
+    with _budget_lock:
+        if _budget["day"] != _today():
+            _budget.update(day=_today(), usd=0.0)
+        _budget["usd"] += usd
+        snapshot = dict(_budget)
+    try:
+        os.makedirs(os.path.dirname(BUDGET_FILE) or ".", exist_ok=True)
+        with open(BUDGET_FILE, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f)
+    except OSError as exc:
+        print(f"[warn] could not save the budget file: {exc}")
+    if snapshot["usd"] * USD_INR >= DAILY_BUDGET_INR > 0:
+        print(f"[warn] daily AI budget of ₹{DAILY_BUDGET_INR:g} used up; passages only until midnight IST")
+
+
+def _estimate_usd(tokens_in: int, tokens_out: int) -> float:
+    return (tokens_in * PRICE_IN_PER_M + tokens_out * PRICE_OUT_PER_M) / 1_000_000
+
+
 # ---------- AI availability ----------
 _ai_paused_until = 0.0
 
 
+def ai_state() -> str:
+    if not AI_WANTED:
+        return "off"
+    if time.time() < _ai_paused_until:
+        return "paused"
+    if not budget_left():
+        return "budget"
+    return "on"
+
+
 def ai_available() -> bool:
-    return AI_WANTED and time.time() >= _ai_paused_until
+    return ai_state() == "on"
+
+
+# Errors that mean "no more AI for a while": quota, rate limit, bad key, or (OpenRouter) out of credits.
+_QUOTA_SIGNS = ("402", "429", "403", "401", "RESOURCE_EXHAUSTED", "quota", "credits",
+                "API_KEY_INVALID", "PERMISSION_DENIED")
+
+
+def _is_quota_error(msg: str) -> bool:
+    return any(k in msg for k in _QUOTA_SIGNS)
 
 
 def _pause_ai(reason: str) -> None:
@@ -254,6 +356,114 @@ def _follow_up_query(question: str, history: list[dict]) -> str:
     last_q = next((h["content"] for h in reversed(history) if h["role"] == "user"), "")
     return f"{question} {last_q}".strip()
 
+
+# ---------- the AI half: one streaming call, OpenRouter or Gemini, with its cost counted ----------
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+class AIError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+
+
+def _openrouter_stream(prompt: str, system: str | None, temperature: float, max_tokens: int) -> Iterator[str]:
+    messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+    payload = {
+        "model": AI_MODEL,
+        "messages": messages,
+        "stream": True,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "usage": {"include": True},
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_KEY}",
+        "HTTP-Referer": "https://brahmavidya.co.in",
+        "X-Title": "RaSa chat",
+    }
+    usage, written, started = None, [], False
+    try:
+        with httpx.stream("POST", OPENROUTER_URL, json=payload, headers=headers,
+                          timeout=httpx.Timeout(90.0, connect=10.0)) as resp:
+            if resp.status_code != 200:
+                body = resp.read().decode("utf-8", "replace")
+                try:
+                    body = json.loads(body).get("error", {}).get("message", body)
+                except ValueError:
+                    pass
+                raise AIError(resp.status_code, str(body)[:300])
+            started = True  # refused calls cost nothing; from here on they are billed
+            for line in resp.iter_lines():
+                if not line.startswith("data:"):
+                    continue  # keep-alive comments
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                obj = json.loads(data)
+                if obj.get("error"):  # e.g. credits run out mid-answer
+                    err = obj["error"]
+                    raise AIError(int(err.get("code") or 500), str(err.get("message", ""))[:300])
+                if obj.get("usage"):
+                    usage = obj["usage"]
+                for choice in obj.get("choices") or []:
+                    text = (choice.get("delta") or {}).get("content")
+                    if text:
+                        written.append(text)
+                        yield text
+    finally:
+        if usage and usage.get("cost") is not None:
+            _add_spend(float(usage["cost"]))
+        elif usage:
+            _add_spend(_estimate_usd(usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)))
+        elif started:  # no usage seen (visitor left, or a mid-answer error): count a rough guess
+            _add_spend(_estimate_usd((len(prompt) + len(system or "")) // 3, len("".join(written)) // 3))
+
+
+def _gemini_stream(prompt: str, system: str | None, temperature: float, max_tokens: int) -> Iterator[str]:
+    r = rag()
+    tokens_in = tokens_out = 0
+    try:
+        for chunk in r.client.models.generate_content_stream(
+            model=AI_MODEL,
+            contents=prompt,
+            config=gtypes.GenerateContentConfig(
+                system_instruction=system, temperature=temperature, max_output_tokens=max_tokens
+            ),
+        ):
+            meta = getattr(chunk, "usage_metadata", None)
+            if meta:
+                tokens_in = meta.prompt_token_count or tokens_in
+                tokens_out = (meta.candidates_token_count or 0) + (getattr(meta, "thoughts_token_count", 0) or 0)
+            if chunk.text:
+                yield chunk.text
+    finally:
+        _add_spend(_estimate_usd(tokens_in or len(prompt) // 3, tokens_out))
+
+
+def ai_stream(prompt: str, system: str | None = SYSTEM_INSTRUCTION,
+              temperature: float = 0.2, max_tokens: int = AI_MAX_TOKENS) -> Iterator[str]:
+    fn = _openrouter_stream if AI_PROVIDER == "openrouter" else _gemini_stream
+    return fn(prompt, system, temperature, max_tokens)
+
+
+def _rewrite_query(question: str, history: list[dict]) -> str:
+    """Turn a follow-up into a standalone search query (one small AI call, counted in the budget)."""
+    convo = "\n".join(f"{m['role'].upper()}: {m['content'][:400]}" for m in history[-4:])
+    prompt = (
+        "Rewrite the latest user question as a concise, standalone search query for a "
+        "corpus on Indian musicology, danceology, Srividya, and Samskaras. "
+        "Preserve the user's language and any Sanskrit/Kannada terms. Return ONLY the query.\n\n"
+        f"Conversation:\n{convo}\n\nLatest question: {question}"
+    )
+    try:
+        out = "".join(ai_stream(prompt, system=None, temperature=0.0, max_tokens=128)).strip()
+        return out or _follow_up_query(question, history)
+    except Exception as exc:
+        if _is_quota_error(str(exc)):
+            _pause_ai(str(exc))
+        return _follow_up_query(question, history)
+
 # ---------- routes ----------
 @app.get("/health")
 def health():
@@ -263,10 +473,25 @@ def health():
             "ok": True,
             "chunks": len(r.chunks),
             "dense": bool(r.has_dense_index and _dense_ok),
-            "ai": "on" if ai_available() else ("paused" if AI_WANTED else "off"),
+            "ai": ai_state(),  # on | paused | budget | off
         }
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+
+
+@app.get("/usage")
+def usage(token: str = ""):
+    """Today's AI spending, for the owner only."""
+    if not ADMIN_TOKEN or token != ADMIN_TOKEN:
+        raise HTTPException(403, "Not allowed.")
+    return {
+        "day": _today(),
+        "spent_inr": round(spent_today_inr(), 2),
+        "budget_inr": DAILY_BUDGET_INR,
+        "provider": AI_PROVIDER,
+        "model": AI_MODEL,
+        "ai": ai_state(),
+    }
 
 
 @app.get("/meta")
@@ -298,7 +523,8 @@ def chat(body: ChatIn, request: Request):
         use_ai = ai_available()
         try:
             if history and use_ai:
-                query = r._rewrite_query(q, history)
+                query = _rewrite_query(q, history)
+                use_ai = ai_available()  # the rewrite may have used up the budget or hit a quota
             else:
                 query = _follow_up_query(q, history)
             passages = r.retrieve(
@@ -335,20 +561,15 @@ def chat(body: ChatIn, request: Request):
 
         wrote = False
         try:
-            prompt = r._build_prompt(q, passages, history=history or None)
-            ai_stream = r.client.models.generate_content_stream(
-                model=r.chat_model,
-                contents=prompt,
-                config=gtypes.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION, temperature=0.2),
-            )
-            for chunk in ai_stream:
-                if chunk.text:
-                    wrote = True
-                    yield _line({"type": "delta", "text": chunk.text})
+            # The AI reads only the best few passages; [1]..[AI_PASSAGES] match the first sources shown.
+            prompt = r._build_prompt(q, passages[:AI_PASSAGES], history=history or None)
+            for text in ai_stream(prompt):
+                wrote = True
+                yield _line({"type": "delta", "text": text})
             yield _line({"type": "done"})
         except Exception as exc:
             msg = str(exc)
-            if any(k in msg for k in ("429", "RESOURCE_EXHAUSTED", "quota", "API_KEY_INVALID", "PERMISSION_DENIED", "403")):
+            if _is_quota_error(msg):
                 _pause_ai(msg)
             else:
                 print(f"[error] AI summary: {exc}")
