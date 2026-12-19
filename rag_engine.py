@@ -217,7 +217,7 @@ class RaSaRAG:
             if self._st_model is None:
                 from sentence_transformers import SentenceTransformer
 
-                self._st_model = SentenceTransformer(self.embed_model)
+                self._st_model = SentenceTransformer(self.embed_model, device="cpu")  # CPU is enough, and ZeroGPU fakes a GPU
             q_text = f"query: {query}" if "e5" in self.embed_model.lower() else query
             vec = self._st_model.encode(q_text, normalize_embeddings=True)
             vec = np.array(vec, dtype=np.float32)
