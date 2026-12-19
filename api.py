@@ -133,10 +133,15 @@ def rag() -> RaSaRAG:
 
 @app.on_event("startup")
 def _warm() -> None:
-    """Load the corpus and the embedding model before the first visitor arrives."""
-    global _dense_ok
+    """Start the server at once and load the corpus and embedding model in the background.
+    (Hosts such as Hugging Face ZeroGPU check the server soon after start-up, so it must not wait.)"""
     _load_budget()
     print(f"[info] AI: {AI_PROVIDER} {AI_MODEL} ({ai_state()}), budget ₹{DAILY_BUDGET_INR:g}/day")
+    threading.Thread(target=_load_engine, daemon=True).start()
+
+
+def _load_engine() -> None:
+    global _dense_ok
     try:
         r = rag()
         if r.has_dense_index:
