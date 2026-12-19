@@ -21,7 +21,15 @@ os.chdir(CODE)
 sys.path.insert(0, CODE)
 
 import gradio as gr  # noqa: E402
+import spaces  # noqa: E402
 import uvicorn  # noqa: E402
+
+
+@spaces.GPU(duration=5)
+def _gpu_placeholder():
+    """ZeroGPU Spaces must declare one GPU function to start. RaSa runs on CPU and never calls this."""
+    return None
+
 
 from api import app  # noqa: E402  (the FastAPI app: /health, /meta, /chat, /feedback, /usage)
 
